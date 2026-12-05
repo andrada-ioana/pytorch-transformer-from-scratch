@@ -1,5 +1,5 @@
 from data_trf import load_imdb, load_imdb_synth, load_xor
-from models import BaselineClassifier
+from baseline_models import BaselineClassifier
 from train_utils import train_and_eval
 
 if __name__ == "__main__":

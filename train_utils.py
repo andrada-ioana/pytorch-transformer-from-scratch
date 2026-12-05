@@ -1,5 +1,5 @@
 import torch
-from data import make_batch
+from data_utils import make_batch
 
 
 def train_and_eval(model, train_data, val_data, pad_idx, epochs=5, batch_size=64, lr=1e-3, max_len=None, verbose=True):

@@ -1,6 +1,6 @@
 import torch
 import torch.nn as nn
-from data import make_batch
+from data_utils import make_batch
 from data_trf import load_imdb
 
 
