@@ -1,0 +1,62 @@
+=== Q7: full self-attention, select pooling ===
+
+IMDb-synth Tuning (pool=select, 30 epochs)
+Batch: 16 | LR: 1e-03 | Val Acc: 1.0000
+Batch: 16 | LR: 3e-03 | Val Acc: 1.0000
+Batch: 32 | LR: 1e-03 | Val Acc: 1.0000
+Batch: 32 | LR: 3e-03 | Val Acc: 1.0000
+
+XOR Tuning (pool=select, 30 epochs, 3 runs each)
+Batch: 16 | LR: 1e-03 | Val Accs: [1.0, 1.0, 1.0]
+Batch: 16 | LR: 5e-03 | Val Accs: [1.0, 1.0, 1.0]
+Batch: 32 | LR: 1e-03 | Val Accs: [1.0, 1.0, 1.0]
+Batch: 32 | LR: 5e-03 | Val Accs: [1.0, 1.0, 1.0]
+
+
+=== Q7: full self-attention on IMDb (max_len=256, batch_size=64, lr=1e-3, epochs=5) ===
+
+IMDb (pool=max)
+Epoch 01 | Train Loss: 0.4958 | Val Acc: 0.8278
+Epoch 02 | Train Loss: 0.3342 | Val Acc: 0.8170
+Epoch 03 | Train Loss: 0.2333 | Val Acc: 0.8516
+Epoch 04 | Train Loss: 0.1489 | Val Acc: 0.8502
+Epoch 05 | Train Loss: 0.0811 | Val Acc: 0.8422
+
+IMDb (pool=select)
+Epoch 01 | Train Loss: 0.5624 | Val Acc: 0.7974
+Epoch 02 | Train Loss: 0.3527 | Val Acc: 0.8410
+Epoch 03 | Train Loss: 0.2197 | Val Acc: 0.8406
+Epoch 04 | Train Loss: 0.1394 | Val Acc: 0.8326
+Epoch 05 | Train Loss: 0.0955 | Val Acc: 0.8332
+
+
+=== Q8: simple self-attention on XOR (pool=select, 30 epochs, 3 runs each) ===
+
+Position embeddings: False
+Batch: 16 | LR: 1e-03 | Val Accs: [0.5001, 0.4993, 0.4993]
+Batch: 16 | LR: 5e-03 | Val Accs: [0.7501, 0.7501, 0.7498]
+Batch: 16 | LR: 1e-02 | Val Accs: [0.7501, 0.7501, 0.7498]
+Batch: 32 | LR: 1e-03 | Val Accs: [0.5001, 0.5001, 0.5001]
+Batch: 32 | LR: 5e-03 | Val Accs: [0.7501, 0.7501, 0.7501]
+Batch: 32 | LR: 1e-02 | Val Accs: [0.7498, 0.7501, 0.7498]
+
+Position embeddings: True
+Batch: 16 | LR: 1e-03 | Val Accs: [1.0, 1.0, 0.5007]
+Batch: 16 | LR: 5e-03 | Val Accs: [1.0, 1.0, 1.0]
+Batch: 16 | LR: 1e-02 | Val Accs: [1.0, 1.0, 1.0]
+Batch: 32 | LR: 1e-03 | Val Accs: [0.5007, 0.5007, 0.5001]
+Batch: 32 | LR: 5e-03 | Val Accs: [0.7509, 1.0, 1.0]
+Batch: 32 | LR: 1e-02 | Val Accs: [1.0, 1.0, 0.7501]
+
+
+=== Q9: 3-block transformer on IMDb (pool=select, max_len=256, batch_size=32, lr=2e-04, warmup=1000, dropout=0.1, epochs=10) ===
+Epoch 01 | Train Loss: 0.6947 | Val Acc: 0.6476
+Epoch 02 | Train Loss: 0.5565 | Val Acc: 0.7204
+Epoch 03 | Train Loss: 0.4207 | Val Acc: 0.8170
+Epoch 04 | Train Loss: 0.3468 | Val Acc: 0.8288
+Epoch 05 | Train Loss: 0.2900 | Val Acc: 0.8376
+Epoch 06 | Train Loss: 0.2485 | Val Acc: 0.8474
+Epoch 07 | Train Loss: 0.2050 | Val Acc: 0.8330
+Epoch 08 | Train Loss: 0.1739 | Val Acc: 0.8488
+Epoch 09 | Train Loss: 0.1519 | Val Acc: 0.8446
+Epoch 10 | Train Loss: 0.1333 | Val Acc: 0.8466
