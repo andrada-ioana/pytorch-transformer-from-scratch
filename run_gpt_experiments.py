@@ -341,9 +341,10 @@ def train(cfg):
 # plots
 # ---------------------------------------------------------------------------
 
-def plot_run(run_dir, max_smoothing=0.98):
+def plot_run(run_dir, max_smoothing=0.95):
     """Loss curve (train + val, in bits), grad-norm curve and lr curve from a run's CSV logs."""
     import matplotlib
+    import matplotlib.ticker
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
@@ -360,7 +361,7 @@ def plot_run(run_dir, max_smoothing=0.98):
     lrs = [float(r["lr"]) for r in tr]
 
     # exponential moving average; weaker smoothing for short runs so the curve doesn't lag
-    smoothing = min(max_smoothing, max(0.0, 1 - 20 / max(1, len(tr))))
+    smoothing = min(max_smoothing, max(0.0, 1 - 20 / max(1, len(tr))))  # weaker for short runs
 
     def ema(values):
         out, avg = [], None
@@ -369,16 +370,37 @@ def plot_run(run_dir, max_smoothing=0.98):
             out.append(avg)
         return out
 
-    fig, ax = plt.subplots(figsize=(7, 4))
-    ax.plot(steps, loss, color="tab:blue", alpha=0.25, linewidth=0.8)
-    ax.plot(steps, ema(loss), color="tab:blue", label="train (smoothed)")
-    ax.plot([int(r["step"]) for r in ev], [float(r["val_bits"]) for r in ev], "o-", color="tab:orange",
-            label="validation (last position)")
-    ax.axhline(math.log2(cfg["vocab_size"]), color="grey", linestyle=":", label="uniform guess")
-    if "ideal_val_bits" in cfg:
-        ax.axhline(cfg["ideal_val_bits"], color="tab:red", linestyle=":", label="perfect model (validation)")
-    ax.set(xlabel="batches", ylabel="loss (bits per character)", title=f"{run_dir.name}: loss")
-    ax.legend(); ax.grid(alpha=0.3); fig.tight_layout()
+    ev_steps = [int(r["step"]) for r in ev]
+    ev_bits = [float(r["val_bits"]) for r in ev]
+    smooth = ema(loss)
+    ideal = cfg.get("ideal_val_bits")
+
+    # left: the whole run on a log scale; right: zoom on the end of training, where the curves are close
+    fig, (ax, zoom) = plt.subplots(1, 2, figsize=(12, 4.2))
+    for a in (ax, zoom):
+        a.plot(steps, loss, color="tab:blue", alpha=0.2, linewidth=0.6)
+        a.plot(steps, smooth, color="tab:blue", label="train (smoothed; dropout on, all positions)")
+        a.plot(ev_steps, ev_bits, "o-", color="tab:orange", label="validation (last position, 1000 batches)")
+        if ideal:
+            a.axhline(ideal, color="tab:red", linestyle=":", label=f"perfect model on validation ({ideal:.4f})")
+        a.grid(alpha=0.3)
+    ax.axhline(math.log2(cfg["vocab_size"]), color="grey", linestyle="--", label="uniform guess")
+    ax.set(xlabel="batches", ylabel="loss (bits per character, log scale)", yscale="log", title=f"{run_dir.name}: loss")
+    ax.set_yticks([t for t in (0.5, 0.6, 0.8, 1, 2, 3, 4, 5, 6)])
+    ax.yaxis.set_major_formatter(matplotlib.ticker.ScalarFormatter())
+    ax.yaxis.set_minor_formatter(matplotlib.ticker.NullFormatter())
+    ax.legend(fontsize=8)
+
+    z0 = max(cfg.get("warmup", 0), steps[len(steps) // 10] if steps else 0)  # after warmup / first 10%
+    tail = [v for st, v in zip(steps, smooth) if st >= z0] + [v for st, v in zip(ev_steps, ev_bits) if st >= z0]
+    if ideal:
+        tail.append(ideal)
+    if tail:
+        pad = 0.15 * (max(tail) - min(tail)) + 1e-3
+        zoom.set_ylim(min(tail) - pad, max(tail) + pad)
+    zoom.set_xlim(z0, steps[-1] if steps else 1)
+    zoom.set(xlabel="batches", ylabel="loss (bits per character)", title=f"zoom: batches {z0:,} onwards")
+    fig.tight_layout()
     fig.savefig(run_dir / "loss.png", dpi=150); plt.close(fig)
 
     fig, ax = plt.subplots(figsize=(7, 4))
