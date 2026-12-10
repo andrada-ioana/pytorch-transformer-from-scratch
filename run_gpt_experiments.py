@@ -4,6 +4,7 @@ Part 4 (Q10-Q14): autoregressive character-level transformer on the toy grammar.
 Usage
     python run_gpt_experiments.py test          # correctness checks (CPU, ~1 min)
     python run_gpt_experiments.py smoke         # tiny end-to-end run (CPU, ~1 min)
+    python run_gpt_experiments.py bench         # training speed of a few settings (GPU, ~2 min)
     python run_gpt_experiments.py q12           # val bits at init vs. after a short run
     python run_gpt_experiments.py q13           # 50k batches, val loss + samples every 10k
     python run_gpt_experiments.py q14           # long run with cosine decay + temperature sweep
@@ -127,6 +128,21 @@ def truncate_log(path, max_step):
         csv.writer(f).writerows(kept)
 
 
+def train_step(model, optimizer, scaler, x, y, clip, use_amp):
+    """One optimisation step. Returns the per-token loss (nats) and the gradient norm before clipping."""
+    with torch.autocast(device_type=x.device.type, dtype=torch.float16, enabled=use_amp):
+        logits = model(x)                                       # (b, L, vocab)
+    loss = sequence_loss(logits.float(), y)                     # per-token cross-entropy (nats)
+
+    optimizer.zero_grad(set_to_none=True)
+    scaler.scale(loss).backward()
+    scaler.unscale_(optimizer)                                  # so clipping sees the true gradients
+    grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), clip if clip > 0 else float("inf"))
+    scaler.step(optimizer)                                      # skipped if fp16 gradients overflowed
+    scaler.update()
+    return loss.detach(), grad_norm
+
+
 class CsvLog:
     def __init__(self, path, header, append):
         exists = path.exists()
@@ -203,11 +219,14 @@ def train(cfg):
     # so the samples at different steps are directly comparable.
     seeds = sample_batch(val_data, cfg.n_samples, cfg.seed_len, torch.Generator().manual_seed(cfg.seed + 1))
     t_start = time.time()              # this session (for speed / eta)
+    eval_seconds = 0.0                 # time spent evaluating, excluded from the training speed
     t0 = t_start - prev_seconds        # whole run, across resumes (for the logs)
 
     def evaluate(step):
-        nonlocal best_bits
-        bits = validation_bits(model, val_data, cfg.context, cfg.eval_batches, cfg.eval_batch_size, seed=cfg.seed)
+        nonlocal best_bits, eval_seconds
+        t_eval = time.time()
+        bits = validation_bits(model, val_data, cfg.context, cfg.eval_batches, cfg.eval_batch_size,
+                               seed=cfg.seed, use_amp=use_amp)
         texts = [decode(generate(model, s, cfg.sample_len, cfg.temperature), i2c) for s in seeds]
         validity = sum(word_validity(t[cfg.seed_len:], valid_words) for t in texts) / len(texts)
         elapsed = time.time() - t0
@@ -231,6 +250,8 @@ def train(cfg):
         if bits < best_bits:
             best_bits = bits
             torch.save(model.state_dict(), run_dir / "best.pt")
+        eval_seconds += time.time() - t_eval
+        print(f"(evaluation took {time.time() - t_eval:.0f} s)\n")
         return bits
 
     if start_step == 0:
@@ -249,20 +270,10 @@ def train(cfg):
 
         x, y = sample_xy(train_data, cfg.batch_size, cfg.context)  # (b, L) inputs, (b, L) targets
 
-        with torch.autocast(device_type=device.type, dtype=torch.float16, enabled=use_amp):
-            logits = model(x)                                       # (b, L, vocab)
-        loss = sequence_loss(logits.float(), y)                     # per-token cross-entropy (nats)
-
-        optimizer.zero_grad(set_to_none=True)
-        scaler.scale(loss).backward()
-        scaler.unscale_(optimizer)                                  # so clipping sees the true gradients
-        grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(),
-                                                   cfg.clip if cfg.clip > 0 else float("inf"))
-        scaler.step(optimizer)                                      # skipped if fp16 gradients overflowed
-        scaler.update()
+        loss, grad_norm = train_step(model, optimizer, scaler, x, y, cfg.clip, use_amp)
 
         # accumulate on the device; only sync with the CPU when we log
-        window_loss += loss.detach()
+        window_loss += loss
         finite = torch.isfinite(grad_norm)
         window_gn += torch.where(finite, grad_norm, torch.zeros_like(grad_norm))
         window_gn_count += finite.float()
@@ -279,10 +290,10 @@ def train(cfg):
                 tb.add_scalar("train/grad_norm", gn, step)
                 tb.add_scalar("train/lr", lr, step)
             if step % cfg.print_every == 0:
-                rate = (step - start_step) / (time.time() - t_start)
+                rate = (step - start_step) / (time.time() - t_start - eval_seconds)
                 eta = (cfg.num_batches - step) / max(rate, 1e-9) / 60
                 print(f"step {step:>7,} | loss {loss_nats / LN2:.4f} bits | grad norm {gn:7.3f} "
-                      f"| lr {lr:.2e} | {rate:5.1f} batches/s | eta {eta:6.1f} min", flush=True)
+                      f"| lr {lr:.2e} | {rate:5.1f} batches/s (training only) | eta {eta:6.1f} min", flush=True)
             window_loss.zero_(); window_gn.zero_(); window_gn_count.zero_(); window_n = 0
 
         if step % cfg.eval_every == 0 or step == cfg.num_batches:
@@ -448,12 +459,56 @@ def run_tests():
 
 
 # ---------------------------------------------------------------------------
+# speed benchmark
+# ---------------------------------------------------------------------------
+
+def benchmark(args, warmup_steps=10, timed_steps=40):
+    """Training speed of a few configurations (no evaluation), to choose settings before long runs."""
+    device = get_device()
+    sync = torch.cuda.synchronize if device.type == "cuda" else (lambda: None)
+    (train_data, _), (i2c, _) = load_toy()
+    train_data = train_data.long().to(device)
+
+    variants = [
+        ("emb 300, batch 64, amp (default)", {}),
+        ("emb 288, batch 64, amp", dict(emb=288)),
+        ("emb 300, batch 32, amp", dict(batch_size=32)),
+        ("emb 288, batch 32, amp", dict(emb=288, batch_size=32)),
+        ("emb 300, batch 64, no amp", dict(amp=False)),
+    ]
+    print(f"device={device} | {timed_steps} timed training steps per configuration\n")
+    for label, overrides in variants:
+        cfg = Config(**overrides)
+        use_amp = cfg.amp and device.type == "cuda"
+        try:
+            torch.manual_seed(0)
+            model = GPT(len(i2c), cfg.emb, cfg.heads, cfg.depth, cfg.context, cfg.dropout).to(device)
+            optimizer = torch.optim.Adam(model.parameters(), lr=1e-4)
+            scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
+            for i in range(warmup_steps + timed_steps):
+                if i == warmup_steps:
+                    sync(); t = time.time()
+                x, y = sample_xy(train_data, cfg.batch_size, cfg.context)
+                train_step(model, optimizer, scaler, x, y, cfg.clip, use_amp)
+            sync()
+            rate = timed_steps / (time.time() - t)
+            print(f"{label:34s} | {rate:5.2f} batches/s | {rate * cfg.batch_size * cfg.context / 1000:6.1f}k tokens/s "
+                  f"| 50k batches = {50_000 / rate / 3600:4.1f} h", flush=True)
+        except torch.OutOfMemoryError:
+            print(f"{label:34s} | out of memory")
+        finally:
+            model = optimizer = scaler = None
+            if device.type == "cuda":
+                torch.cuda.empty_cache()
+
+
+# ---------------------------------------------------------------------------
 # command line
 # ---------------------------------------------------------------------------
 
 def parse_args(argv):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("experiment", choices=["test", "plot", *PRESETS])
+    parser.add_argument("experiment", choices=["test", "plot", "bench", *PRESETS])
     parser.add_argument("path", nargs="?", help="run directory (for 'plot')")
     parser.add_argument("--lrs", type=float, nargs="+", default=[1e-4, 3e-4, 1e-3], help="learning rates (sweep)")
     for f in fields(Config):
@@ -482,6 +537,8 @@ if __name__ == "__main__":
 
     if args.experiment == "test":
         run_tests()
+    elif args.experiment == "bench":
+        benchmark(args)
     elif args.experiment == "plot":
         plot_run(args.path)
     elif args.experiment == "sweep":

@@ -20,13 +20,14 @@ def sequence_loss(logits, targets):
 
 
 @torch.no_grad()
-def validation_bits(model, data, context, num_batches=1000, batch_size=64, seed=0):
+def validation_bits(model, data, context, num_batches=1000, batch_size=64, seed=0, use_amp=False):
     """
     Q12: estimate the validation loss in bits per character.
     Sample random windows of length context+1, feed the first `context` tokens,
     and score -log p(target) only at the LAST position (where the model has the
     full context). Average over num_batches * batch_size predictions, convert to log2.
     A fixed seed means every evaluation (init vs. trained) uses the same windows.
+    use_amp runs the forward pass in fp16 on CUDA (faster); the loss itself is computed in fp32.
     """
     was_training = model.training
     model.eval()  # disables dropout
@@ -37,7 +38,8 @@ def validation_bits(model, data, context, num_batches=1000, batch_size=64, seed=
     for _ in range(num_batches):
         seq = sample_batch(data, batch_size, context + 1, generator)
         inputs, targets = seq[:, :-1], seq[:, -1]                 # (b, context), (b,)
-        logits = model(inputs)[:, -1, :]                          # last position only -> (b, vocab)
+        with torch.autocast(device_type=data.device.type, dtype=torch.float16, enabled=use_amp):
+            logits = model(inputs)[:, -1, :]                      # last position only -> (b, vocab)
         total += F.cross_entropy(logits.float(), targets, reduction="sum")
 
     model.train(was_training)
