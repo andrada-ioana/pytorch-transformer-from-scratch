@@ -100,3 +100,58 @@ def word_validity(text, valid_words):
     if not words:
         return 0.0  # no complete words at all (e.g. an untrained model that never emits a space)
     return sum(w in valid_words for w in words) / len(words)
+
+
+
+def sentence_probability(words, grammar=None, start=None):
+    """
+    Exact probability that the toy grammar generates exactly this sentence (a list of words).
+    Each rule picks one of its options uniformly at random. Some sentences can be built in more
+    than one way (e.g. "X walks while Y runs briefly"), so we sum over ALL derivations, with a
+    memoised recursion over (symbol, span) - the "inside" algorithm for context-free grammars.
+    """
+    from functools import lru_cache
+    from data_trf import SENT, TOY
+
+    grammar = TOY if grammar is None else grammar
+    start = SENT if start is None else start
+    rules = {k: [tuple(option.split()) for option in v] for k, v in grammar.items()}
+    words = tuple(words)
+
+    @lru_cache(maxsize=None)
+    def symbol(sym, i, j):                       # P(sym generates words[i:j])
+        if sym not in rules:                     # a plain word
+            return 1.0 if j == i + 1 and words[i] == sym else 0.0
+        return sum(sequence(option, i, j) for option in rules[sym]) / len(rules[sym])
+
+    @lru_cache(maxsize=None)
+    def sequence(symbols, i, j):                 # P(symbols, in order, generate words[i:j])
+        if len(symbols) == 1:
+            return symbol(symbols[0], i, j)
+        # every symbol produces at least one word, which also stops the left recursion "_s -> _s _adv"
+        return sum(symbol(symbols[0], i, k) * sequence(symbols[1:], k, j)
+                   for k in range(i + 1, j - len(symbols) + 2))
+
+    return symbol(start, 0, len(words))
+
+
+def ideal_bits_per_char(text, skip=0, grammar=None, start=None):
+    """
+    Bits per character that a PERFECT model (one that knows the grammar) scores on this text.
+    No model can do better on average. By the chain rule, the bits it spends on one sentence plus
+    its " . " separator add up to -log2 P(sentence). Sentences starting in the first `skip`
+    characters are left out, matching validation_bits, which only scores positions with a full
+    context. The text must be whole sentences, each followed by " . " (as load_toy makes them).
+    """
+    sentences = text.split(" . ")
+    assert sentences[-1] == "", "text must end with ' . '"
+    bits = chars = pos = 0
+    for sentence in sentences[:-1]:
+        length = len(sentence) + len(" . ")
+        if pos >= skip:
+            p = sentence_probability(sentence.split(), grammar, start)
+            assert p > 0, f"not a sentence of the grammar: {sentence!r}"
+            bits += -math.log2(p)
+            chars += length
+        pos += length
+    return bits / chars

@@ -39,7 +39,8 @@ import torch
 from data_trf import load_toy
 from data_utils import sample_batch, sample_xy
 from gpt_models import GPT
-from gpt_utils import LN2, decode, generate, sequence_loss, validation_bits, word_validity
+from gpt_utils import (LN2, decode, generate, ideal_bits_per_char, sentence_probability, sequence_loss,
+                       validation_bits, word_validity)
 
 
 @dataclass
@@ -50,7 +51,10 @@ class Config:
 
     # data
     final: bool = False            # False: train/val split; True: train/test split
-    ntrain: int = 100_000          # characters of toy data (assignment default: 100_000)
+    # characters of toy training data. The model sees ~800M characters in a 50k-batch run, so with only
+    # 100k characters it reads every character ~8,000 times and memorises them (validation loss rises while
+    # training loss falls below the grammar's entropy floor). 50M characters -> ~16 passes: nothing to memorise.
+    ntrain: int = 50_000_000
 
     # model (assignment suggestion: context 256, emb 300, 6 heads, 6 blocks, dropout 0.1)
     context: int = 256
@@ -71,6 +75,7 @@ class Config:
 
     # evaluation and sampling
     eval_every: int = 10_000
+    extra_evals: tuple = ()        # additional evaluation steps (e.g. early on, to show the samples improving)
     eval_batches: int = 1_000      # Q12: average over 1000 batches
     eval_batch_size: int = 64
     n_samples: int = 3             # samples per evaluation (fixed seeds)
@@ -87,11 +92,11 @@ class Config:
 
 
 PRESETS = {
-    "smoke": dict(name="smoke", emb=64, heads=4, depth=2, context=64, batch_size=32, lr=1e-3, warmup=50,
+    "smoke": dict(name="smoke", ntrain=100_000, emb=64, heads=4, depth=2, context=64, batch_size=32, lr=1e-3, warmup=50,
                   num_batches=400, eval_every=200, eval_batches=20, sample_len=120, print_every=100,
                   amp=False, final_temperatures=(0.5, 1.0)),
     "q12": dict(name="q12", num_batches=5_000, eval_every=5_000),
-    "q13": dict(name="q13", num_batches=50_000, eval_every=10_000),
+    "q13": dict(name="q13", num_batches=50_000, eval_every=10_000, extra_evals=(250, 500, 1_000, 2_000, 5_000)),
     "q14": dict(name="q14", num_batches=100_000, eval_every=10_000, schedule="cosine",
                 final_temperatures=(0.0, 0.5, 0.8, 1.0)),
     "sweep": dict(num_batches=3_000, eval_every=3_000, eval_batches=200, n_samples=1),
@@ -177,6 +182,8 @@ def train(cfg):
     train_data, val_data = train_data.long().to(device), val_data.long().to(device)
     vocab_size = len(i2c)
     valid_words = set(decode(train_data, i2c).split())
+    floor_bits = ideal_bits_per_char(decode(val_data, i2c), skip=cfg.context)  # perfect model on this val text
+    passes = cfg.num_batches * cfg.batch_size * cfg.context / train_data.numel()
 
     # --- model + optimiser
     model = GPT(vocab_size, cfg.emb, cfg.heads, cfg.depth, cfg.context, cfg.dropout).to(device)
@@ -196,11 +203,18 @@ def train(cfg):
         print(f"Resumed from step {start_step}")
 
     meta = dict(asdict(cfg), n_params=n_params, vocab_size=vocab_size, device=str(device), amp_used=use_amp,
-                train_chars=train_data.numel(), val_chars=val_data.numel())
+                train_chars=train_data.numel(), val_chars=val_data.numel(),
+                passes_over_train=passes, ideal_val_bits=floor_bits)
     (run_dir / "config.json").write_text(json.dumps(meta, indent=2))
     print(f"[{cfg.name}] device={device} amp={use_amp} params={n_params:,} vocab={vocab_size} "
           f"train={train_data.numel():,} val={val_data.numel():,} chars | init loss should be ~log2({vocab_size}) "
           f"= {math.log2(vocab_size):.2f} bits")
+    print(f"[{cfg.name}] ~{passes:.1f} passes over the training text | params per training char "
+          f"{n_params / train_data.numel():.2f} | a perfect model scores {floor_bits:.4f} bits/char on this "
+          f"validation text (no model can beat it)")
+    if passes > 100:
+        print(f"[{cfg.name}] WARNING: >100 passes over the training text -> the model will memorise it. "
+              f"Increase --ntrain.")
 
     # --- logging
     if resuming:
@@ -296,7 +310,7 @@ def train(cfg):
                       f"| lr {lr:.2e} | {rate:5.1f} batches/s (training only) | eta {eta:6.1f} min", flush=True)
             window_loss.zero_(); window_gn.zero_(); window_gn_count.zero_(); window_n = 0
 
-        if step % cfg.eval_every == 0 or step == cfg.num_batches:
+        if step % cfg.eval_every == 0 or step == cfg.num_batches or step in cfg.extra_evals:
             evaluate(step)
             torch.save(dict(model=model.state_dict(), optimizer=optimizer.state_dict(), scaler=scaler.state_dict(),
                             step=step, best_bits=best_bits, seconds=time.time() - t0), ckpt_path)
@@ -361,6 +375,8 @@ def plot_run(run_dir, max_smoothing=0.98):
     ax.plot([int(r["step"]) for r in ev], [float(r["val_bits"]) for r in ev], "o-", color="tab:orange",
             label="validation (last position)")
     ax.axhline(math.log2(cfg["vocab_size"]), color="grey", linestyle=":", label="uniform guess")
+    if "ideal_val_bits" in cfg:
+        ax.axhline(cfg["ideal_val_bits"], color="tab:red", linestyle=":", label="perfect model (validation)")
     ax.set(xlabel="batches", ylabel="loss (bits per character)", title=f"{run_dir.name}: loss")
     ax.legend(); ax.grid(alpha=0.3); fig.tight_layout()
     fig.savefig(run_dir / "loss.png", dpi=150); plt.close(fig)
@@ -417,6 +433,18 @@ def run_tests():
         changed[:, p + 1:] = torch.randint(0, vocab, changed[:, p + 1:].shape)
         assert torch.allclose(out[:, :p + 1], model(changed)[:, :p + 1], atol=1e-5), f"leak at position {p}"
     print("Q11 model: shape, context check, causality OK")
+
+    # perfect-model reference: exact on tiny grammars, including one with two derivations of a sentence
+    g = {"_s": ["aa", "bb", "cc", "dd"]}
+    assert abs(ideal_bits_per_char("aa . bb . ", 0, g, "_s") - 2 / 5) < 1e-12   # 2 bits per 5 chars
+    g = {"_s": ["x _t", "_u y", "z"], "_t": ["y"], "_u": ["x"]}                  # "x y" can be built two ways
+    assert abs(sentence_probability(["x", "y"], g, "_s") - 2 / 3) < 1e-12
+    assert sentence_probability(["y", "x"], g, "_s") == 0.0
+    g = {"_s": ["_s _a", "w"], "_a": ["v"]}                                      # left recursion terminates
+    assert abs(sentence_probability(["w", "v", "v"], g, "_s") - 1 / 8) < 1e-12
+    (_, val_text_ids), (i2c_toy, _) = load_toy()
+    assert 0.5 < ideal_bits_per_char(decode(val_text_ids, i2c_toy), skip=256) < 0.6
+    print("perfect-model reference: OK")
 
     # Q11 loss: per-token cross-entropy matches a manual computation
     logits, targets = torch.randn(3, 7, vocab), torch.randint(0, vocab, (3, 7))
