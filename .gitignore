@@ -5,3 +5,6 @@ __pycache__/
 *.py[cod]
 .ipynb_checkpoints/
 .idea/
+# Part 4 runs (logs, plots, checkpoints)
+runs/
+*.pt
