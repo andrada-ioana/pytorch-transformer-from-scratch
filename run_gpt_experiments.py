@@ -372,26 +372,45 @@ def plot_run(run_dir, max_smoothing=0.95):
 
     ev_steps = [int(r["step"]) for r in ev]
     ev_bits = [float(r["val_bits"]) for r in ev]
-    smooth = ema(loss)
     ideal = cfg.get("ideal_val_bits")
 
-    # left: the whole run on a log scale; right: zoom on the end of training, where the curves are close
-    fig, (ax, zoom) = plt.subplots(1, 2, figsize=(12, 4.2))
-    for a in (ax, zoom):
-        a.plot(steps, loss, color="tab:blue", alpha=0.2, linewidth=0.6)
-        a.plot(steps, smooth, color="tab:blue", label="train (smoothed; dropout on, all positions)")
-        a.plot(ev_steps, ev_bits, "o-", color="tab:orange", label="validation (last position, 1000 batches)")
-        if ideal:
-            a.axhline(ideal, color="tab:red", linestyle=":", label=f"perfect model on validation ({ideal:.4f})")
-        a.grid(alpha=0.3)
-    ax.axhline(math.log2(cfg["vocab_size"]), color="grey", linestyle="--", label="uniform guess")
-    ax.set(xlabel="batches", ylabel="loss (bits per character, log scale)", yscale="log", title=f"{run_dir.name}: loss")
-    ax.set_yticks([t for t in (0.5, 0.6, 0.8, 1, 2, 3, 4, 5, 6)])
+    # Sized for a report page (about 4.8 inches wide), so the text stays readable when the figure is
+    # scaled to the text width. Batches on a "symlog" axis (linear up to 100, logarithmic after), so
+    # the fast early phase is not squeezed into the left edge.
+    plt.rcParams.update({"font.size": 9, "axes.titlesize": 9.5, "legend.fontsize": 8})
+
+    def batch_axis(a):
+        a.set_xscale("symlog", linthresh=100, linscale=0.4)
+        a.set_xlim(0, steps[-1] if steps else 1)
+        a.xaxis.set_major_locator(matplotlib.ticker.FixedLocator(
+            [t for t in (0, 100, 1_000, 10_000, 100_000) if t <= (steps[-1] if steps else 1)]))
+        a.xaxis.set_major_formatter(matplotlib.ticker.FuncFormatter(lambda v, _: f"{int(v):,}"))
+        a.xaxis.set_minor_formatter(matplotlib.ticker.NullFormatter())
+        a.set_xlabel("batches (log scale above 100)")
+
+    # left: the whole run (each logged point is already a mean over log_every batches, so it is plotted
+    # as is - smoothing would make it lag the fast early drop); right: zoom on the end of training
+    fig, (ax, zoom) = plt.subplots(1, 2, figsize=(7.2, 3.0))
+    ax.plot(steps, loss, color="tab:blue", linewidth=0.8, label="train (dropout on, all positions)")
+    ax.plot(ev_steps, ev_bits, "o-", color="tab:orange", markersize=3.5, label="validation (last position)")
+    if ideal:
+        ax.axhline(ideal, color="tab:red", linestyle=":", label=f"perfect model ({ideal:.4f})")
+    ax.axhline(math.log2(cfg["vocab_size"]), color="grey", linestyle="--", linewidth=0.9,
+               label=f"uniform guess ({math.log2(cfg['vocab_size']):.2f})")
+    batch_axis(ax)
+    ax.set(ylabel="bits per character (log scale)", yscale="log", title="Whole run")
+    ax.set_yticks([0.5, 0.6, 0.8, 1, 2, 3, 4, 5])
     ax.yaxis.set_major_formatter(matplotlib.ticker.ScalarFormatter())
     ax.yaxis.set_minor_formatter(matplotlib.ticker.NullFormatter())
-    ax.legend(fontsize=8)
+    ax.grid(alpha=0.3)
 
-    z0 = max(cfg.get("warmup", 0), steps[len(steps) // 10] if steps else 0)  # after warmup / first 10%
+    z0 = round(max(cfg.get("warmup", 0), steps[len(steps) // 10] if steps else 0), -3)  # past warmup / 10%
+    smooth = ema(loss)
+    zoom.plot(steps, loss, color="tab:blue", alpha=0.2, linewidth=0.5)
+    zoom.plot(steps, smooth, color="tab:blue", linewidth=1.1)
+    zoom.plot(ev_steps, ev_bits, "o-", color="tab:orange", markersize=3.5)
+    if ideal:
+        zoom.axhline(ideal, color="tab:red", linestyle=":")
     tail = [v for st, v in zip(steps, smooth) if st >= z0] + [v for st, v in zip(ev_steps, ev_bits) if st >= z0]
     if ideal:
         tail.append(ideal)
@@ -399,18 +418,22 @@ def plot_run(run_dir, max_smoothing=0.95):
         pad = 0.15 * (max(tail) - min(tail)) + 1e-3
         zoom.set_ylim(min(tail) - pad, max(tail) + pad)
     zoom.set_xlim(z0, steps[-1] if steps else 1)
-    zoom.set(xlabel="batches", ylabel="loss (bits per character)", title=f"zoom: batches {z0:,} onwards")
-    fig.tight_layout()
-    fig.savefig(run_dir / "loss.png", dpi=150); plt.close(fig)
+    zoom.xaxis.set_major_formatter(matplotlib.ticker.FuncFormatter(lambda v, _: f"{int(v / 1000)}k"))
+    zoom.set(xlabel="batches", ylabel="bits per character",
+             title=f"Zoom from batch {z0:,} (train smoothed)")
+    zoom.grid(alpha=0.3)
+    fig.legend(*ax.get_legend_handles_labels(), loc="lower center", ncol=2, frameon=False)
+    fig.tight_layout(rect=(0, 0.13, 1, 1))
+    fig.savefig(run_dir / "loss.png", dpi=200); plt.close(fig)
 
-    fig, ax = plt.subplots(figsize=(7, 4))
-    ax.plot(steps, gn, color="tab:green", alpha=0.25, linewidth=0.8)
-    ax.plot(steps, ema(gn), color="tab:green", label="grad norm (smoothed)")
+    fig, ax = plt.subplots(figsize=(6.0, 2.6))
+    ax.plot(steps, gn, color="tab:green", linewidth=0.8, label=f"gradient norm (mean over {cfg.get('log_every', 10)} batches)")
     if cfg["clip"] > 0:
-        ax.axhline(cfg["clip"], color="tab:red", linestyle="--", label=f"clip = {cfg['clip']}")
-    ax.set(xlabel="batches", ylabel="gradient norm (before clipping)", yscale="log", title=f"{run_dir.name}: gradient norm")
-    ax.legend(); ax.grid(alpha=0.3); fig.tight_layout()
-    fig.savefig(run_dir / "grad_norm.png", dpi=150); plt.close(fig)
+        ax.axhline(cfg["clip"], color="tab:red", linestyle="--", linewidth=0.9, label=f"clipping threshold ({cfg['clip']})")
+    batch_axis(ax)
+    ax.set(ylabel="gradient norm before clipping", yscale="log")
+    ax.legend(loc="upper right"); ax.grid(alpha=0.3); fig.tight_layout()
+    fig.savefig(run_dir / "grad_norm.png", dpi=200); plt.close(fig)
 
     fig, ax = plt.subplots(figsize=(7, 3))
     ax.plot(steps, lrs, color="tab:purple")
