@@ -1,6 +1,7 @@
 from data_trf import load_imdb, load_imdb_synth, load_xor
 from baseline_models import BaselineClassifier, SimpleSelfAttentionClassifier
 from train_utils import train_and_eval
+import torch
 
 
 def run_q3():
@@ -106,7 +107,26 @@ def run_q5_extra_experiment():
             )
             print(f"Batch: {batch_size:2d} | LR: {lr:.0e} | Val Acc: {acc:.4f}")
 
+def run_q5_extra_experiment_2():
+    (x_tr, y_tr), (x_va, y_va), (i2w, w2i), numcls = load_imdb_synth()
+
+    for batch_size in [8, 16]:
+        for lr in [5e-4, 1e-3, 2e-3]:
+            for seed in range(5):
+                torch.manual_seed(seed)
+                model = SimpleSelfAttentionClassifier(len(i2w), emb_size=300, num_classes=numcls, pool="select")
+                acc = train_and_eval(
+                    model, (x_tr, y_tr), (x_va, y_va), w2i[".pad"],
+                    epochs=100, batch_size=batch_size, lr=lr, verbose=False
+                )
+                print(f"Batch: {batch_size:2d} | LR: {lr:.0e} | Seed: {seed} | Val Acc: {acc:.4f}")
+                if acc >= 0.99:
+                    print("Solved!")
+                    break
+
 if __name__ == "__main__":
     # run_q3()
     # run_q5()
-    run_q5_extra_experiment()
+    # run_q5_extra_experiment()
+    run_q5_extra_experiment_2()
+
